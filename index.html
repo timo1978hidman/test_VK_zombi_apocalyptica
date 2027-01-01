@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Деревенский Зомбо-Апокалипсис</title>
+<meta name="viewport" content="width=device-width,user-scalable=no,initial-scale=1,minimum-scale=1,maximum-scale=1,viewport-fit=cover"/>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#4E5D46">
+<meta name="format-detection" content="telephone=no">
+<meta name="renderer" content="webkit"/>
+<meta name="force-rendering" content="webkit"/>
+<meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1"/>
+<meta name="msapplication-tap-highlight" content="no">
+<meta name="full-screen" content="yes"/>
+<meta name="x5-fullscreen" content="true"/>
+<meta name="360-fullscreen" content="true"/>
+<meta name="x5-page-mode" content="app">
+<!-- ========================================== -->
+<!-- 1. УНИВЕРСАЛЬНОЕ ПОДКЛЮЧЕНИЕ SDK           -->
+<!--    Автовыбор: ВКонтакте (VK Bridge) или    -->
+<!--    Пикабу (PkbSDK) по параметрам запуска   -->
+<!-- ========================================== -->
+<script>
+(function () {
+'use strict';
+
+// ---------- Определение площадки ----------
+// ВКонтакте сам добавляет к URL параметры запуска vk_app_id / vk_user_id.
+// Проверяем и query (?...), и hash (#...) — для надёжности.
+function hasVkLaunchParams() {
+try {
+var search = window.location.search || '';
+if (/[?&](vk_app_id|vk_user_id)=/.test(search)) return true;
+var hash = window.location.hash || '';
+return /[?&#](vk_app_id|vk_user_id)=/.test(hash);
+} catch (e) {
+return false;
+}
+}
+
+var IS_VK = hasVkLaunchParams();
+window.__platformName = IS_VK ? 'vk' : 'pikabu';
+console.log('[Platform Boot] Platform:', window.__platformName);
+
+// ---------- Единый контракт для Platform.ts (шаг 2) ----------
+// Резолвится ОБЕИМИ ветками: { name: 'vk'|'pikabu', sdk: any|null, ready: boolean }
+window.__platformInitPromise = new Promise(function (resolve) {
+window.__platformInitResolver = resolve;
+});
+var unifiedSettled = false;
+function settleUnified(name, sdk, ready) {
+if (unifiedSettled) return;
+unifiedSettled = true;
+window.__platformName = name;
+window.__platformInitResolver({ name: name, sdk: sdk || null, ready: !!ready });
+}
+
+// ---------- Legacy-контракт Pikabu (его ждёт текущий Platform.ts) ----------
+window._pikabuSDK = null;
+window._pikabuReady = false;
+window._pikabuInitPromise = new Promise(function (resolve) {
+window._pikabuInitResolver = resolve;
+});
+var pikabuSettled = false;
+function settlePikabu(sdk) {
+if (pikabuSettled) return;
+pikabuSettled = true;
+window._pikabuInitResolver(sdk || null);
+}
+
+// ---------- Загрузчик скрипта: таймаут + запасной CDN ----------
+function loadScript(urls, onSuccess, onFail) {
+var i = 0;
+function tryNext() {
+if (i >= urls.length) { onFail(); return; }
+var url = urls[i++];
+var tag = document.createElement('script');
+tag.src = url;
+tag.async = true;
+var finished = false;
+var timer = setTimeout(function () {
+if (finished) return;
+finished = true;
+console.warn('[Platform Boot] Script timeout:', url);
+tryNext();
+}, 5000);
+tag.onload = function () {
+if (finished) return;
+finished = true;
+clearTimeout(timer);
+onSuccess();
+};
+tag.onerror = function () {
+if (finished) return;
+finished = true;
+clearTimeout(timer);
+console.warn('[Platform Boot] Script load error:', url);
+tryNext();
+};
+document.head.appendChild(tag);
+}
+tryNext();
+}
+
+// ================= ВЕТКА PIKABU (поведение 1-в-1 как раньше) =================
+// Preloader-реклама показывается на этапе загрузки (строго до gameStarted)
+async function showPreloader(sdk) {
+if (!sdk || !sdk.ads || !sdk.ads.preloader) return;
+try {
+const canShow = await sdk.ads.preloader.canShow();
+if (canShow) {
+console.log('[Pikabu Ads] Showing preloader ad...');
+await sdk.ads.preloader.show();
+console.log('[Pikabu Ads] Preloader finished.');
+}
+} catch (err) {
+console.warn('[Pikabu Ads] Preloader error (ignored):', err);
+}
+}
+
+// Вызывается после загрузки sdk.js.
+// Если загрузка упала — PkbSDK undefined, уходим в fallback.
+window.initPikabuSDK = function () {
+if (typeof PkbSDK === 'undefined') {
+console.warn('[Pikabu SDK] PkbSDK is undefined! Running outside Pikabu?');
+settlePikabu(null);
+settleUnified('pikabu', null, false);
+return;
+}
+Promise.resolve()
+.then(function () {
+return PkbSDK.init();
+})
+.then(async function (sdk) {
+window._pikabuSDK = sdk;
+window._pikabuReady = true;
+console.log('[Pikabu SDK] Initialized successfully!', sdk);
+// Preloader-реклама СРАЗУ после инициализации,
+// строго ДО вызова gameStarted (согласно документации Пикабу)
+await showPreloader(sdk);
+settlePikabu(sdk);
+settleUnified('pikabu', sdk, true);
+})
+.catch(function (err) {
+console.error('[Pikabu SDK] Init error:', err);
+settlePikabu(null);
+settleUnified('pikabu', null, false);
+});
+};
+
+// ================= ВЕТКА VK =================
+window.__vkBridge = null;
+
+function initVkBridge() {
+var bridge = window.vkBridge || null;
+if (!bridge || typeof bridge.send !== 'function') {
+console.warn('[VK Bridge] vkBridge is undefined after script load!');
+settleUnified('vk', null, false);
+return;
+}
+window.__vkBridge = bridge;
+var initDone = false;
+// Страховка: если VKWebAppInit завис (запуск вне VK / прямой link без клиента)
+var initTimer = setTimeout(function () {
+if (initDone) return;
+initDone = true;
+console.warn('[VK Bridge] VKWebAppInit timeout — continuing without confirmed init.');
+settleUnified('vk', bridge, false);
+}, 4000);
+bridge.send('VKWebAppInit')
+.then(function () {
+if (initDone) return;
+initDone = true;
+clearTimeout(initTimer);
+console.log('[VK Bridge] VKWebAppInit OK');
+settleUnified('vk', bridge, true);
+})
+.catch(function (err) {
+if (initDone) return;
+initDone = true;
+clearTimeout(initTimer);
+console.error('[VK Bridge] VKWebAppInit error:', err);
+// Мост передаём даже при ошибке init: вызовы в Platform обёрнуты в try/catch
+settleUnified('vk', bridge, false);
+});
+}
+
+// ================= СТАРТ =================
+if (IS_VK) {
+// На ВКонтакте SDK Пикабу НЕ загружаем вообще.
+// Legacy-промис Пикабу резолвим сразу null — старый Platform.ts не зависнет.
+settlePikabu(null);
+loadScript(
+[
+'https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js',
+'https://cdn.jsdelivr.net/npm/@vkontakte/vk-bridge/dist/browser.min.js'
+],
+function () { initVkBridge(); },
+function () {
+console.warn('[VK Bridge] All CDNs failed — offline mode.');
+settleUnified('vk', null, false);
+}
+);
+// Глобальная страховка ВК-ветки (guard от двойного резолва внутри)
+setTimeout(function () {
+settleUnified('vk', window.__vkBridge || null, false);
+}, 15000);
+} else {
+loadScript(
+['https://games.pikabu.ru/sdk/sdk.js'],
+function () { window.initPikabuSDK(); },
+function () { window.initPikabuSDK(); } // PkbSDK undefined → штатный fallback
+);
+// Страховка как раньше: 5 секунд на загрузку+init.
+// Preloader не считается: _pikabuReady ставится ДО показа рекламы.
+setTimeout(function () {
+if (!window._pikabuReady && !pikabuSettled) {
+console.warn('[Pikabu SDK] Timeout — running without SDK.');
+settlePikabu(null);
+settleUnified('pikabu', null, false);
+}
+}, 5000);
+}
+})();
+</script>
+<link rel="stylesheet" type="text/css" href="style.f76d1.css"/>
+<style>
+html, body {
+margin: 0;
+padding: 0;
+width: 100%;
+height: 100%;
+overflow: hidden;
+overscroll-behavior: none;
+background: #4E5D46;
+font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+-webkit-tap-highlight-color: transparent;
+-webkit-user-select: none;
+user-select: none;
+touch-action: none;
+}
+#GameDiv, #Cocos3dGameContainer, #GameCanvas {
+width: 100%;
+height: 100%;
+display: block;
+touch-action: none;
+outline: none;
+background-color: #4E5D46 !important;
+}
+#orientation-overlay {
+display: none;
+position: fixed;
+inset: 0;
+background-color: #4E5D46;
+z-index: 9999999;
+justify-content: center;
+align-items: center;
+flex-direction: column;
+}
+@media screen and (orientation: portrait) {
+#orientation-overlay {
+display: flex;
+}
+}
+@keyframes rotateMobilePhone {
+0% { transform: rotate(0deg); }
+30% { transform: rotate(-90deg); }
+70% { transform: rotate(-90deg); }
+100% { transform: rotate(0deg); }
+}
+.vector-phone-icon {
+width: 100px;
+height: 100px;
+animation: rotateMobilePhone 2.5s ease-in-out infinite;
+}
+.rotate-text {
+color: #EDE7F6;
+margin-top: 24px;
+font-size: 16px;
+font-weight: 600;
+letter-spacing: 0.5px;
+text-align: center;
+padding: 0 20px;
+}
+#custom-splash {
+position: fixed;
+inset: 0;
+background-color: #4E5D46;
+z-index: 999999;
+display: flex;
+flex-direction: column;
+align-items: center;
+justify-content: center;
+transition: opacity 0.4s ease-out, visibility 0.4s ease-out;
+}
+@keyframes iconPulse {
+0% { transform: scale(1); filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.25)); }
+50% { transform: scale(1.05); filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.4)); }
+100% { transform: scale(1); filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.25)); }
+}
+.splash-icon {
+width: 110px;
+height: 110px;
+object-fit: cover;
+animation: iconPulse 1.8s infinite ease-in-out;
+margin-bottom: 24px;
+}
+.splash-progress-track {
+width: 240px;
+height: 8px;
+background-color: rgba(255, 255, 255, 0.2);
+border-radius: 6px;
+overflow: hidden;
+margin-bottom: 14px;
+}
+.splash-progress-fill {
+width: 0%;
+height: 100%;
+background: #EDE7F6;
+border-radius: 6px;
+transition: width 0.1s linear;
+}
+.splash-percent {
+color: #EDE7F6;
+font-size: 15px;
+font-weight: 700;
+margin-bottom: 4px;
+font-variant-numeric: tabular-nums;
+}
+.splash-subtext {
+color: #EDE7F6;
+font-size: 13px;
+letter-spacing: 1px;
+text-transform: uppercase;
+font-weight: 600;
+opacity: 0.9;
+}
+.splash-hidden {
+opacity: 0 !important;
+visibility: hidden !important;
+pointer-events: none !important;
+}
+</style>
+</head>
+<body>
+<div id="orientation-overlay">
+<svg class="vector-phone-icon" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect x="6" y="2" width="12" height="20" rx="2" stroke="#EDE7F6" stroke-width="1.5"/>
+<circle cx="12" cy="19" r="0.75" fill="#EDE7F6"/>
+<path d="M4 16C2.5 13.5 2.5 10.5 4 8" stroke="#D1C4E9" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M20 8C21.5 10.5 21.5 13.5 20 16" stroke="#D1C4E9" stroke-width="1.5" stroke-linecap="round"/>
+<path d="M2 10L4 8L6 10" stroke="#D1C4E9" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M22 14L20 16L18 14" stroke="#D1C4E9" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+<div class="rotate-text">Поверните устройство горизонтально</div>
+</div>
+<div id="custom-splash">
+<img class="splash-icon" src="index.3cb88.png" alt="Деревенский Зомбо-Апокалипсис">
+<div class="splash-progress-track">
+<div class="splash-progress-fill" id="splashFill"></div>
+</div>
+<div class="splash-percent" id="splashPercent">0%</div>
+<div class="splash-subtext">Загрузка игры...</div>
+</div>
+<div id="GameDiv" cc_exact_fit_screen="true">
+<div id="Cocos3dGameContainer">
+<canvas id="GameCanvas" oncontextmenu="event.preventDefault()" tabindex="0"></canvas>
+</div>
+</div>
+<script src="src/polyfills.bundle.5adbf.js" charset="utf-8"></script>
+<script src="src/system.bundle.543e6.js" charset="utf-8"></script>
+<script src="src/import-map.fc429.json" type="systemjs-importmap" charset="utf-8"></script>
+<script>
+(function () {
+'use strict';
+// ===== Прогресс-бар сплэш-экрана =====
+const fillBar = document.getElementById('splashFill');
+const percentText = document.getElementById('splashPercent');
+const splashScreen = document.getElementById('custom-splash');
+let currentProgress = 0;
+let targetProgress = 0;
+let sceneReady = false;
+let progressTimer = null;
+function renderProgress(value) {
+currentProgress = Math.min(100, Math.max(currentProgress, value));
+if (fillBar) fillBar.style.width = currentProgress + '%';
+if (percentText) percentText.textContent = Math.round(currentProgress) + '%';
+}
+// Плавная "живая" имитация загрузки до 95%, финиш — по сигналу из игры
+progressTimer = setInterval(function () {
+if (sceneReady) return;
+if (targetProgress < 95) {
+targetProgress += (95 - targetProgress) * 0.03 + 0.2;
+}
+if (currentProgress < targetProgress) {
+renderProgress(currentProgress + (targetProgress - currentProgress) * 0.15 + 0.3);
+}
+}, 100);
+// Эту функцию вызывает Platform.ts, когда игра загружена
+window.__onGameReady = function () {
+if (sceneReady) return;
+sceneReady = true;
+if (progressTimer !== null) {
+clearInterval(progressTimer);
+progressTimer = null;
+}
+renderProgress(100);
+requestAnimationFrame(function () {
+if (!splashScreen) return;
+splashScreen.classList.add('splash-hidden');
+setTimeout(function () {
+if (splashScreen.parentNode) {
+splashScreen.parentNode.removeChild(splashScreen);
+}
+}, 450);
+});
+};
+// Хард-таймаут 20 сек на случай зависания
+setTimeout(function () {
+window.__onGameReady();
+}, 20000);
+// Запуск Cocos
+System.import('./index.73f35.js').catch(function (err) {
+console.error('Ошибка загрузки Cocos:', err);
+window.__onGameReady();
+});
+// ===== Защита от зума, скролла и выделения на тач-устройствах =====
+const canvas = document.getElementById('GameCanvas');
+if (!canvas) return;
+['gesturestart', 'gesturechange', 'gestureend'].forEach(function (type) {
+document.addEventListener(type, function (e) { e.preventDefault(); }, { passive: false });
+});
+// Блокировка double-tap zoom
+let lastTouchEnd = 0;
+document.addEventListener('touchend', function (e) {
+const now = Date.now();
+if (now - lastTouchEnd <= 350) e.preventDefault();
+lastTouchEnd = now;
+}, { passive: false });
+// Блокировка pinch-zoom
+document.addEventListener('touchmove', function (e) {
+if (e.touches.length > 1 || (e.scale && e.scale !== 1)) e.preventDefault();
+}, { passive: false });
+// Фокус на канвасе при касании/клике
+function focusCanvas(e) {
+if (e.target && e.target.tagName === 'CANVAS') {
+try { e.target.focus(); } catch (_) {}
+}
+}
+document.addEventListener('pointerdown', focusCanvas, { passive: true });
+document.addEventListener('touchstart', focusCanvas, { passive: true });
+// Запрет выделения на канвасе
+document.addEventListener('selectstart', function (e) {
+if (e.target && e.target.tagName === 'CANVAS') e.preventDefault();
+});
+})();
+</script>
+</body>
+</html>
